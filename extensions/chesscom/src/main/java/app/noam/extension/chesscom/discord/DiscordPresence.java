@@ -37,6 +37,7 @@ public final class DiscordPresence {
     private static String details = "";
     private static long sessionStart;
     private static boolean scheduled;
+    private static String lastSent = "";
 
     private DiscordPresence() {}
 
@@ -55,15 +56,26 @@ public final class DiscordPresence {
     /** Named by the activity tracker, when a screen is opened. */
     public static void onActivityResumed(Activity activity) {
         if (activity == null || !active()) return;
-        String text = detailsFor(activity.getClass().getName());
-        if (text.equals(details)) return;
-        details = text;
+        DiscordGateway g = gateway;
+        if (g == null || !g.isRunning()) {
+            if (g != null && g.refused()) return;
+            refresh();
+            return;
+        }
+        details = detailsFor(activity.getClass().getName());
         send();
     }
 
     /** Re-reads the settings: connected, switched on, or neither. Safe to call any time. */
     public static void refresh() {
-        if (application == null) return;
+        if (application == null) {
+            android.content.Context ctx = Utils.context();
+            if (ctx instanceof Application) {
+                application = (Application) ctx;
+            } else {
+                return;
+            }
+        }
         if (!active()) {
             stop();
             return;
@@ -74,6 +86,7 @@ public final class DiscordPresence {
         DiscordGateway current = gateway;
         if (current == null || !current.isRunning()) {
             sessionStart = System.currentTimeMillis();
+            lastSent = "";
             gateway = new DiscordGateway(application);
             gateway.start();
         }
@@ -98,6 +111,7 @@ public final class DiscordPresence {
         DiscordGateway current = gateway;
         gateway = null;
         details = "";
+        lastSent = "";
         if (current != null) current.stop();
         synchronized (SENT) {
             SENT.clear();
@@ -107,6 +121,12 @@ public final class DiscordPresence {
     }
 
     private static boolean active() {
+        if (application == null) {
+            android.content.Context ctx = Utils.context();
+            if (ctx instanceof Application) {
+                application = (Application) ctx;
+            }
+        }
         return application != null
             && Features.discordPatched()
             && Features.isEnabled(Features.DISCORD)
@@ -123,6 +143,8 @@ public final class DiscordPresence {
             current.sendPresence(presence);
             return;
         }
+        String json = presence.toString();
+        if (json.equals(lastSent)) return;
         long now = System.currentTimeMillis();
         synchronized (SENT) {
             while (!SENT.isEmpty() && now - SENT.peekFirst() >= WINDOW_MS) SENT.pollFirst();
@@ -136,6 +158,7 @@ public final class DiscordPresence {
             }
             SENT.addLast(now);
         }
+        lastSent = json;
         current.sendPresence(presence);
     }
 
@@ -150,6 +173,22 @@ public final class DiscordPresence {
                 JSONObject timestamps = new JSONObject();
                 timestamps.put("start", sessionStart);
                 activity.put("timestamps", timestamps);
+            }
+            String user = DiscordSettings.chessComUser();
+            ChessComProfile.refresh(user, () -> MAIN.post(DiscordPresence::send));
+            if (!user.isEmpty()) {
+                String elo = ChessComProfile.rating();
+                activity.put("state", elo.isEmpty() ? user : user + " (" + elo + ")");
+
+                JSONObject party = new JSONObject();
+                party.put("id", "chess-" + user.toLowerCase(Locale.ROOT));
+                activity.put("party", party);
+
+                String profile = "https://www.chess.com/member/" + user;
+                String challenge = "https://www.chess.com/play/online/new?opponent=" + user;
+                activity.put("buttons", new JSONArray().put("View profile").put("Challenge"));
+                activity.put("metadata", new JSONObject().put("button_urls",
+                    new JSONArray().put(profile).put(challenge)));
             }
             JSONArray activities = new JSONArray();
             activities.put(activity);
@@ -169,7 +208,7 @@ public final class DiscordPresence {
     /** What friends read, from the name of the screen that is open. */
     private static String detailsFor(String className) {
         String name = className == null ? "" : className.toLowerCase(Locale.ROOT);
-        if (name.contains("noam.extension.chesscom")) return "Setting up Quwi's Patches";
+        if (name.contains("noam.extension.chesscom")) return "Setting up Chess";
         if (name.contains("review") || name.contains("analysis")) return "Analyzing a game";
         if (name.contains("puzzle")) return "Solving puzzles";
         if (name.contains("lesson") || name.contains("course")) return "In a lesson";

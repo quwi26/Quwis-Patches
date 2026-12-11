@@ -106,7 +106,7 @@ public final class DiscordAuth {
     }
 
     /** A token the gateway accepts now, refreshed first when it is about to run out. */
-    static String accessToken(Context context) throws IOException {
+    static synchronized String accessToken(Context context) throws IOException {
         String access = DiscordSettings.get(DiscordSettings.KEY_ACCESS, "");
         long expiresAt = DiscordSettings.getLong(DiscordSettings.KEY_EXPIRES);
         if (!access.isEmpty() && System.currentTimeMillis() < expiresAt - 60_000L) return access;
@@ -124,10 +124,14 @@ public final class DiscordAuth {
         try {
             store(parse(request(DiscordApp.TOKEN_ENDPOINT, "POST", body, null)));
         } catch (Refused refusal) {
-            // A revoked or used-up refresh token means the user has to connect again. Anything else,
-            // a flat network included, keeps the link for the next try.
-            signOut();
-            throw new IOException("Discord needs to be connected again.");
+            if (refusal.status == 400 || refusal.status == 401) {
+                // A revoked or used-up refresh token means the user has to connect again. Anything else,
+                // a flat network included, keeps the link for the next try.
+                signOut();
+                throw new IOException("Discord needs to be connected again.");
+            }
+            // 429, 5xx...: The connection is maintained, and the gateway retries with an increasing wait time.
+            throw refusal;
         }
         String access = DiscordSettings.get(DiscordSettings.KEY_ACCESS, "");
         if (access.isEmpty()) throw new IOException("Discord needs to be connected again.");
@@ -185,7 +189,7 @@ public final class DiscordAuth {
             int status = connection.getResponseCode();
             InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
             String text = read(stream);
-            if (status >= 400) throw new Refused(refusal(text, status));
+            if (status >= 400) throw new Refused(refusal(text, status), status);
             return text;
         } finally {
             if (connection != null) connection.disconnect();
@@ -213,8 +217,10 @@ public final class DiscordAuth {
 
     /** Discord answered, and said no. The only case where a stored token is worth throwing away. */
     static final class Refused extends IOException {
-        Refused(String message) {
+        final int status;
+        Refused(String message, int status) {
             super(message);
+            this.status = status;
         }
     }
 
